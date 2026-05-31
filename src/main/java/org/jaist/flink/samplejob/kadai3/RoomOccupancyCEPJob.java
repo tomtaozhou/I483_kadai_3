@@ -1,0 +1,262 @@
+package org.jaist.flink.samplejob.kadai3;
+
+import org.jaist.flink.samplejob.kadai3.common.Constants;
+import org.jaist.flink.samplejob.kadai3.common.ParseAndValidate;
+
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.common.serialization.SimpleStringSchema;
+import org.apache.flink.api.java.functions.KeySelector;
+import org.apache.flink.api.java.tuple.Tuple3;
+import org.apache.flink.connector.base.DeliveryGuarantee;
+import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
+import org.apache.flink.connector.kafka.sink.KafkaSink;
+import org.apache.flink.connector.kafka.source.KafkaSource;
+import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
+import org.apache.flink.streaming.api.windowing.assigners.SlidingProcessingTimeWindows;
+import org.apache.flink.streaming.api.windowing.time.Time;
+import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
+import org.apache.flink.util.Collector;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.regex.Matcher;
+
+/**
+ * I483 Kadai 3 - Task 3(b): Room occupancy detection via Complex Event Processing.
+ *
+ * <h2>Rule (designed in Task 3(a))</h2>
+ * Over a 5-minute sliding window refreshed every 30 seconds:
+ * <ol>
+ *   <li>Compute average CO2 (from SCD41 co2 stream).</li>
+ *   <li>Compute the CO2 trend: (avg of second half) - (avg of first half).</li>
+ *   <li>Compute average illumination (BH1750 illumination preferred,
+ *       falling back to RPR0521 illumination if BH1750 is silent).</li>
+ *   <li>Decide:
+ *     <ul>
+ *       <li><b>yes</b>: avg CO2 &ge; 700 ppm
+ *                  <i>OR</i> (CO2 rose by &ge; 30 ppm <i>AND</i> illumination &ge; 50 lux)</li>
+ *       <li><b>no</b>: avg CO2 &lt; 500 ppm <i>AND</i> illumination &lt; 10 lux</li>
+ *       <li><b>unknown</b>: otherwise, or insufficient data</li>
+ *     </ul>
+ *   </li>
+ * </ol>
+ *
+ * <h2>Pipeline</h2>
+ * <pre>
+ *   KafkaSource(i483-allsensors)
+ *       -> flatMap (parse + validate; only own student, only primary sensors)
+ *       -> filter (keep only SCD41-co2 + BH1750/RPR0521-illumination)
+ *       -> keyBy(constant "occupancy")           // join all signals into one keyed stream
+ *       -> SlidingProcessingTimeWindows(5 min, 30 s)
+ *       -> ProcessWindowFunction (apply rule)
+ *       -> KafkaSink(i483-fvtt)  payload="{cep_topic},{yes|no|unknown}"
+ * </pre>
+ */
+public class RoomOccupancyCEPJob {
+
+
+    private static final String CONSUMER_GROUP =
+            Constants.STUDENT_ID + "-kadai3-cep-occupancy";
+
+    /** Constant key — all CEP-relevant events join one keyed stream. */
+    private static final String OCCUPANCY_KEY = "occupancy";
+
+    public static void main(String[] args) throws Exception {
+
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setParallelism(1);
+
+        // 1. Source: i483-allsensors -------------------------------------
+        KafkaSource<String> source = KafkaSource.<String>builder()
+                .setBootstrapServers(Constants.KAFKA_BROKERS)
+                .setTopics(Constants.INPUT_TOPIC)
+                .setGroupId(CONSUMER_GROUP)
+                .setStartingOffsets(OffsetsInitializer.latest())
+                .setValueOnlyDeserializer(new SimpleStringSchema())
+                .build();
+
+        DataStream<String> raw = env.fromSource(
+                source,
+                WatermarkStrategy.noWatermarks(),
+                "kafka-source-allsensors-cep"
+        );
+
+        // 2. Parse + validate (own student, primary sensors only) --------
+        DataStream<Tuple3<String, Long, Double>> parsed = raw
+                .flatMap(new ParseAndValidate(true, true))
+                .returns(org.apache.flink.api.common.typeinfo.TypeInformation.of(
+                        new org.apache.flink.api.common.typeinfo.TypeHint<
+                                Tuple3<String, Long, Double>>() {}))
+                .name("parse-and-validate-cep");
+
+        // 3. Filter to CEP-relevant streams ------------------------------
+        //    Keep: SCD41-co2, BH1750-illumination, RPR0521-illumination.
+        DataStream<Tuple3<String, Long, Double>> cepStream = parsed
+                .filter(RoomOccupancyCEPJob::isRelevantForOccupancy)
+                .name("filter-cep-relevant");
+
+        // 4. keyBy constant: single global stream for this student's occupancy
+        KeySelector<Tuple3<String, Long, Double>, String> constantKey = t -> OCCUPANCY_KEY;
+
+        DataStream<String> occupancy = cepStream
+                .keyBy(constantKey)
+                .window(SlidingProcessingTimeWindows.of(
+                        Time.seconds(Constants.WINDOW_SECONDS),
+                        Time.seconds(Constants.SLIDE_SECONDS)))
+                .process(new OccupancyDecisionFunction())
+                .name("occupancy-decision");
+
+        // 5. Sink: envelope into i483-fvtt -------------------------------
+        KafkaSink<String> sink = KafkaSink.<String>builder()
+                .setBootstrapServers(Constants.KAFKA_BROKERS)
+                .setRecordSerializer(
+                        KafkaRecordSerializationSchema.<String>builder()
+                                .setTopic(Constants.OUTPUT_TOPIC)
+                                .setValueSerializationSchema(new SimpleStringSchema())
+                                .build())
+                .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
+                .build();
+
+        occupancy.sinkTo(sink).name("kafka-sink-fvtt-cep");
+
+        env.execute("I483-Kadai3-CEP-RoomOccupancy-" + Constants.STUDENT_ID);
+    }
+
+    /**
+     * True iff the record belongs to a CEP-relevant sensor stream
+     * for the current student.
+     */
+    private static boolean isRelevantForOccupancy(Tuple3<String, Long, Double> t) {
+        Matcher m = Constants.RAW_TOPIC_PATTERN.matcher(t.f0);
+        if (!m.matches()) {
+            return false;
+        }
+        String sensor = m.group(2);
+        String dtype = m.group(3);
+        if ("SCD41".equals(sensor) && "co2".equals(dtype)) {
+            return true;
+        }
+        if (("BH1750".equals(sensor) || "RPR0521".equals(sensor))
+                && "illumination".equals(dtype)) {
+            return true;
+        }
+        return false;
+    }
+
+    // ======================================================================
+    //  Window function: apply the occupancy rule over the last 5 minutes.
+    // ======================================================================
+    public static class OccupancyDecisionFunction extends
+            ProcessWindowFunction<Tuple3<String, Long, Double>, String, String, TimeWindow> {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public void process(
+                String key,
+                Context ctx,
+                Iterable<Tuple3<String, Long, Double>> events,
+                Collector<String> out) {
+
+            List<Tuple3<String, Long, Double>> co2 = new ArrayList<>();
+            List<Tuple3<String, Long, Double>> illBH = new ArrayList<>();
+            List<Tuple3<String, Long, Double>> illRPR = new ArrayList<>();
+
+            for (Tuple3<String, Long, Double> r : events) {
+                Matcher m = Constants.RAW_TOPIC_PATTERN.matcher(r.f0);
+                if (!m.matches()) continue;
+                String sensor = m.group(2);
+                String dtype = m.group(3);
+                if ("SCD41".equals(sensor) && "co2".equals(dtype)) {
+                    co2.add(r);
+                } else if ("BH1750".equals(sensor) && "illumination".equals(dtype)) {
+                    illBH.add(r);
+                } else if ("RPR0521".equals(sensor) && "illumination".equals(dtype)) {
+                    illRPR.add(r);
+                }
+            }
+
+            String decision = decide(co2, illBH, illRPR);
+            String payload = Constants.CEP_LOGICAL_TOPIC + "," + decision;
+            out.collect(payload);
+        }
+
+        /**
+         * Apply the room occupancy rule (multi-signal fusion).
+         *
+         * Returns one of: "1" (occupied), "0" (unoccupied), "-1" (unknown).
+         * Numeric strings are used so the value is parseable by parseDouble
+         * and can be stored in IoTDB / visualized in Grafana (per lecture 12).
+         *
+         * Design rationale:
+         *   In this deployment the SCD41 CO2 reading is essentially flat
+         *   (~353 ppm regardless of occupancy), so CO2 alone cannot indicate
+         *   presence here. Illumination is therefore the primary signal
+         *   (lights on => human activity), with CO2 absolute value / rising
+         *   trend kept as auxiliary evidence for environments where CO2 is
+         *   informative.
+         */
+        static String decide(List<Tuple3<String, Long, Double>> co2,
+                             List<Tuple3<String, Long, Double>> illBH,
+                             List<Tuple3<String, Long, Double>> illRPR) {
+
+            // --- Illumination: prefer BH1750, else RPR0521 ----------------
+            Double illAvg = null;
+            if (!illBH.isEmpty()) {
+                illAvg = avg(illBH);
+            } else if (!illRPR.isEmpty()) {
+                illAvg = avg(illRPR);
+            }
+
+            // --- CO2: average + half-vs-half trend (auxiliary) ------------
+            Double co2Avg = null;
+            double co2Trend = 0.0;
+            if (co2.size() >= 2) {
+                co2.sort(Comparator.comparingLong(t -> t.f1));
+                co2Avg = avg(co2);
+                int mid = co2.size() / 2;
+                double co2First = avg(co2.subList(0, mid));
+                double co2Second = avg(co2.subList(mid, co2.size()));
+                co2Trend = co2Second - co2First;   // positive = rising
+            }
+
+            // Need at least one usable signal.
+            if (illAvg == null && co2Avg == null) {
+                return "-1";
+            }
+
+            // --- Rule: clearly OCCUPIED -----------------------------------
+            // Primary: lights on => human activity present.
+            if (illAvg != null && illAvg >= Constants.ILLUMINATION_ON_LUX) {
+                return "1";
+            }
+            // Auxiliary: strong CO2 or a clear rising CO2 trend.
+            if (co2Avg != null && co2Avg >= Constants.CO2_OCCUPIED_AVG_PPM) {
+                return "1";
+            }
+            if (co2Avg != null && co2Trend >= Constants.CO2_TREND_RISE_PPM) {
+                return "1";
+            }
+
+            // --- Rule: clearly UNOCCUPIED ---------------------------------
+            // Dark room AND CO2 not elevated => nobody present.
+            if (illAvg != null && illAvg < Constants.ILLUMINATION_DARK_LUX
+                    && (co2Avg == null || co2Avg < Constants.CO2_OCCUPIED_AVG_PPM)) {
+                return "0";
+            }
+
+            // --- Otherwise ambiguous (e.g. dim transitional light) --------
+            return "-1";
+        }
+
+        private static double avg(List<Tuple3<String, Long, Double>> xs) {
+            double s = 0.0;
+            for (Tuple3<String, Long, Double> r : xs) s += r.f2;
+            return s / xs.size();
+        }
+    }
+}
