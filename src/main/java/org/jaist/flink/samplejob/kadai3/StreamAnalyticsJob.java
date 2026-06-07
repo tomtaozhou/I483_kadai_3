@@ -15,11 +15,12 @@ import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsIni
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
-import org.apache.flink.streaming.api.windowing.assigners.SlidingProcessingTimeWindows;
+import org.apache.flink.streaming.api.windowing.assigners.SlidingEventTimeWindows;
 import org.apache.flink.streaming.api.windowing.time.Time;
 import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
 import org.apache.flink.util.Collector;
 
+import java.time.Duration;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.regex.Matcher;
@@ -27,17 +28,23 @@ import java.util.regex.Matcher;
 /**
  * I483 Kadai 3 - Task 1(a) + 1(b): Stream Analytics with Apache Flink.
  *
- * <p>For every primary sensor stream operated by the student, this job computes
- * the minimum, maximum, and average value over the last 5 minutes, refreshed
- * every 30 seconds. The three statistics are published to the Kafka envelope
- * topic {@code i483-fvtt} with payload {@code logical_topic,value}.</p>
+ * <p>For every primary sensor stream the job computes the minimum, maximum, and
+ * average value over the last 5 minutes, refreshed every 30 seconds. The three
+ * statistics are published to the Kafka envelope topic {@code i483-fvtt} with
+ * payload {@code logical_topic,value}.</p>
+ *
+ * <p><b>Time semantics:</b> this version uses <b>Event Time</b> driven by the
+ * sensor reading timestamp (Tuple3.f1) together with a bounded-out-of-orderness
+ * watermark. Windows are therefore reproducible and independent of when/where
+ * the job runs, unlike Processing Time.</p>
  *
  * <h2>Data flow</h2>
  * <pre>
  *   KafkaSource(i483-allsensors)
  *       -> flatMap (parse + validate)  =>  Tuple3<topic, ts, value>
+ *       -> assignTimestampsAndWatermarks (event time = f1)
  *       -> keyBy(topic)
- *       -> SlidingProcessingTimeWindows.of(5 min, 30 s)
+ *       -> SlidingEventTimeWindows.of(5 min, 30 s)
  *       -> ProcessWindowFunction (min, max, avg)  =>  String "logical_topic,value"
  *       -> KafkaSink(i483-fvtt)
  * </pre>
@@ -54,9 +61,15 @@ import java.util.regex.Matcher;
  */
 public class StreamAnalyticsJob {
 
-
     private static final String CONSUMER_GROUP =
         Constants.STUDENT_ID + "-kadai3-analytics";
+
+    /**
+     * How much out-of-orderness the watermark tolerates. Sensor readings can
+     * arrive slightly out of order due to network/broker buffering; 5 s is a
+     * conservative starting point. Tune to the observed lateness of the data.
+     */
+    private static final Duration MAX_OUT_OF_ORDERNESS = Duration.ofSeconds(5);
 
     public static void main(String[] args) throws Exception {
 
@@ -80,32 +93,53 @@ public class StreamAnalyticsJob {
                 .setProperties(consumerProps)
                 .build();
 
+        // No watermarks at the source: the raw record is still an unparsed
+        // String here, so the event timestamp is not yet available. Watermarks
+        // are assigned after parsing (step 2b).
         DataStream<String> raw = env.fromSource(
                 source,
-                WatermarkStrategy.noWatermarks(),    // Processing Time is acceptable for Kadai 3
+                WatermarkStrategy.noWatermarks(),
                 "kafka-source-allsensors"
         );
 
         // ------------------------------------------------------------------
-        // 2. Parse + validate. flatMap (NOT map) so malformed records are skipped.
+        // 2a. Parse + validate. flatMap (NOT map) so malformed records are skipped.
         // ------------------------------------------------------------------
         DataStream<Tuple3<String, Long, Double>> parsed = raw
-                .flatMap(new ParseAndValidate(/*ownStudent*/ true, /*primaryOnly*/ true))
+                .flatMap(new ParseAndValidate(/*ownStudent*/ false, /*primaryOnly*/ true))
                 .returns(org.apache.flink.api.common.typeinfo.TypeInformation.of(
                         new org.apache.flink.api.common.typeinfo.TypeHint<
                                 Tuple3<String, Long, Double>>() {}))
                 .name("parse-and-validate");
 
         // ------------------------------------------------------------------
-        // 3. Group by topic and apply a 5-minute sliding window every 30 seconds.
-        //    SlidingProcessingTimeWindows guarantees that a window is emitted
-        //    every SLIDE_SECONDS, covering the latest WINDOW_SECONDS of data.
+        // 2b. Assign event-time timestamps + watermarks.
+        //     The reading timestamp (f1) is the event time. Watermarks lag the
+        //     max seen timestamp by MAX_OUT_OF_ORDERNESS so that moderately
+        //     out-of-order readings are still placed in the correct window.
+        // ------------------------------------------------------------------
+        DataStream<Tuple3<String, Long, Double>> timed = parsed
+                .assignTimestampsAndWatermarks(
+                        WatermarkStrategy
+                                .<Tuple3<String, Long, Double>>forBoundedOutOfOrderness(
+                                        MAX_OUT_OF_ORDERNESS)
+                                .withTimestampAssigner((event, recordTs) -> event.f1)
+                                // If a key can go idle (no new readings), this
+                                // prevents its inactivity from holding back the
+                                // global watermark for other keys.
+                                .withIdleness(Duration.ofMinutes(1)))
+                .name("assign-event-time-watermarks");
+
+        // ------------------------------------------------------------------
+        // 3. Group by topic and apply a 5-minute sliding EVENT-TIME window
+        //    every 30 seconds. A window fires when the watermark passes its end,
+        //    so emission is driven by event time rather than the wall clock.
         // ------------------------------------------------------------------
         KeySelector<Tuple3<String, Long, Double>, String> byTopic = t -> t.f0;
 
-        DataStream<String> analytics = parsed
+        DataStream<String> analytics = timed
                 .keyBy(byTopic)
-                .window(SlidingProcessingTimeWindows.of(
+                .window(SlidingEventTimeWindows.of(
                         Time.seconds(Constants.WINDOW_SECONDS),
                         Time.seconds(Constants.SLIDE_SECONDS)))
                 .process(new MinMaxAvgWindowFunction())

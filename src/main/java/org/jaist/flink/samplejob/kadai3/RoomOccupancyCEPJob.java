@@ -15,11 +15,12 @@ import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsIni
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
-import org.apache.flink.streaming.api.windowing.assigners.SlidingProcessingTimeWindows;
+import org.apache.flink.streaming.api.windowing.assigners.SlidingEventTimeWindows;
 import org.apache.flink.streaming.api.windowing.time.Time;
 import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
 import org.apache.flink.util.Collector;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -28,42 +29,49 @@ import java.util.regex.Matcher;
 /**
  * I483 Kadai 3 - Task 3(b): Room occupancy detection via Complex Event Processing.
  *
+ * <p><b>Multi-room variant:</b> occupancy is computed independently for EVERY
+ * student's room. The stream is keyed by student id, so each student's CO2 and
+ * illumination signals form their own keyed window and produce their own
+ * occupancy decision. The output logical topic carries the corresponding
+ * student id, i.e. {@code i483-sensors-{student}-cep-room_occupancy}.</p>
+ *
+ * <p><b>Time semantics:</b> Event Time driven by the sensor reading timestamp
+ * (Tuple3.f1) plus a bounded-out-of-orderness watermark. The 5-minute window
+ * contents (and the CO2 half-vs-half trend, which sorts on f1) are therefore
+ * reproducible and independent of when the job runs.</p>
+ *
  * <h2>Rule (designed in Task 3(a))</h2>
- * Over a 5-minute sliding window refreshed every 30 seconds:
+ * Over a 5-minute sliding window refreshed every 30 seconds, per student:
  * <ol>
  *   <li>Compute average CO2 (from SCD41 co2 stream).</li>
  *   <li>Compute the CO2 trend: (avg of second half) - (avg of first half).</li>
- *   <li>Compute average illumination (BH1750 illumination preferred,
- *       falling back to RPR0521 illumination if BH1750 is silent).</li>
- *   <li>Decide:
- *     <ul>
- *       <li><b>yes</b>: avg CO2 &ge; 700 ppm
- *                  <i>OR</i> (CO2 rose by &ge; 30 ppm <i>AND</i> illumination &ge; 50 lux)</li>
- *       <li><b>no</b>: avg CO2 &lt; 500 ppm <i>AND</i> illumination &lt; 10 lux</li>
- *       <li><b>unknown</b>: otherwise, or insufficient data</li>
- *     </ul>
- *   </li>
+ *   <li>Compute average illumination (BH1750 preferred, else RPR0521).</li>
+ *   <li>Decide occupied / unoccupied / unknown.</li>
  * </ol>
  *
  * <h2>Pipeline</h2>
  * <pre>
  *   KafkaSource(i483-allsensors)
- *       -> flatMap (parse + validate; only own student, only primary sensors)
+ *       -> flatMap (parse + validate; ALL students, primary sensors only)
  *       -> filter (keep only SCD41-co2 + BH1750/RPR0521-illumination)
- *       -> keyBy(constant "occupancy")           // join all signals into one keyed stream
- *       -> SlidingProcessingTimeWindows(5 min, 30 s)
+ *       -> assignTimestampsAndWatermarks (event time = f1)
+ *       -> keyBy(student)                          // one independent room per student
+ *       -> SlidingEventTimeWindows(5 min, 30 s)
  *       -> ProcessWindowFunction (apply rule)
- *       -> KafkaSink(i483-fvtt)  payload="{cep_topic},{yes|no|unknown}"
+ *       -> KafkaSink(i483-fvtt)  payload="i483-sensors-{student}-cep-room_occupancy,{1|0|-1}"
  * </pre>
  */
 public class RoomOccupancyCEPJob {
 
-
     private static final String CONSUMER_GROUP =
             Constants.STUDENT_ID + "-kadai3-cep-occupancy";
 
-    /** Constant key — all CEP-relevant events join one keyed stream. */
-    private static final String OCCUPANCY_KEY = "occupancy";
+    /**
+     * How much out-of-orderness the watermark tolerates. Sensor readings can
+     * arrive slightly out of order due to network/broker buffering; 5 s is a
+     * conservative starting point. Tune to the observed lateness of the data.
+     */
+    private static final Duration MAX_OUT_OF_ORDERNESS = Duration.ofSeconds(5);
 
     public static void main(String[] args) throws Exception {
 
@@ -79,15 +87,19 @@ public class RoomOccupancyCEPJob {
                 .setValueOnlyDeserializer(new SimpleStringSchema())
                 .build();
 
+        // No watermarks at the source: the raw record is still an unparsed
+        // String here, so the event timestamp is not yet available. Watermarks
+        // are assigned after parsing + filtering (step 3b).
         DataStream<String> raw = env.fromSource(
                 source,
                 WatermarkStrategy.noWatermarks(),
                 "kafka-source-allsensors-cep"
         );
 
-        // 2. Parse + validate (own student, primary sensors only) --------
+        // 2. Parse + validate (ALL students, primary sensors only) -------
+        //    restrictToOwnStudent = false: we want every student's room.
         DataStream<Tuple3<String, Long, Double>> parsed = raw
-                .flatMap(new ParseAndValidate(true, true))
+                .flatMap(new ParseAndValidate(false, true))
                 .returns(org.apache.flink.api.common.typeinfo.TypeInformation.of(
                         new org.apache.flink.api.common.typeinfo.TypeHint<
                                 Tuple3<String, Long, Double>>() {}))
@@ -99,12 +111,25 @@ public class RoomOccupancyCEPJob {
                 .filter(RoomOccupancyCEPJob::isRelevantForOccupancy)
                 .name("filter-cep-relevant");
 
-        // 4. keyBy constant: single global stream for this student's occupancy
-        KeySelector<Tuple3<String, Long, Double>, String> constantKey = t -> OCCUPANCY_KEY;
+        // 3b. Assign event-time timestamps + watermarks ------------------
+        DataStream<Tuple3<String, Long, Double>> timed = cepStream
+                .assignTimestampsAndWatermarks(
+                        WatermarkStrategy
+                                .<Tuple3<String, Long, Double>>forBoundedOutOfOrderness(
+                                        MAX_OUT_OF_ORDERNESS)
+                                .withTimestampAssigner((event, recordTs) -> event.f1)
+                                .withIdleness(Duration.ofMinutes(1)))
+                .name("assign-event-time-watermarks");
 
-        DataStream<String> occupancy = cepStream
-                .keyBy(constantKey)
-                .window(SlidingProcessingTimeWindows.of(
+        // 4. keyBy student: each student's room is an independent stream --
+        KeySelector<Tuple3<String, Long, Double>, String> byStudent = t -> {
+            Matcher m = Constants.RAW_TOPIC_PATTERN.matcher(t.f0);
+            return m.matches() ? m.group(1) : "unknown";   // group(1) = student
+        };
+
+        DataStream<String> occupancy = timed
+                .keyBy(byStudent)
+                .window(SlidingEventTimeWindows.of(
                         Time.seconds(Constants.WINDOW_SECONDS),
                         Time.seconds(Constants.SLIDE_SECONDS)))
                 .process(new OccupancyDecisionFunction())
@@ -128,7 +153,7 @@ public class RoomOccupancyCEPJob {
 
     /**
      * True iff the record belongs to a CEP-relevant sensor stream
-     * for the current student.
+     * (SCD41-co2, BH1750-illumination, or RPR0521-illumination), for ANY student.
      */
     private static boolean isRelevantForOccupancy(Tuple3<String, Long, Double> t) {
         Matcher m = Constants.RAW_TOPIC_PATTERN.matcher(t.f0);
@@ -148,7 +173,8 @@ public class RoomOccupancyCEPJob {
     }
 
     // ======================================================================
-    //  Window function: apply the occupancy rule over the last 5 minutes.
+    //  Window function: apply the occupancy rule over the last 5 minutes,
+    //  independently for each student (the window key).
     // ======================================================================
     public static class OccupancyDecisionFunction extends
             ProcessWindowFunction<Tuple3<String, Long, Double>, String, String, TimeWindow> {
@@ -157,7 +183,7 @@ public class RoomOccupancyCEPJob {
 
         @Override
         public void process(
-                String key,
+                String student,                 // window key = student id
                 Context ctx,
                 Iterable<Tuple3<String, Long, Double>> events,
                 Collector<String> out) {
@@ -171,6 +197,8 @@ public class RoomOccupancyCEPJob {
                 if (!m.matches()) continue;
                 String sensor = m.group(2);
                 String dtype = m.group(3);
+                // All events here already belong to the same student (the key),
+                // so we only need to separate by sensor/dtype.
                 if ("SCD41".equals(sensor) && "co2".equals(dtype)) {
                     co2.add(r);
                 } else if ("BH1750".equals(sensor) && "illumination".equals(dtype)) {
@@ -181,8 +209,10 @@ public class RoomOccupancyCEPJob {
             }
 
             String decision = decide(co2, illBH, illRPR);
-            String payload = Constants.CEP_LOGICAL_TOPIC + "," + decision;
-            out.collect(payload);
+            // Logical topic carries THIS student's id (not the hard-coded one).
+            String logicalTopic =
+                    "i483-sensors-" + student + "-cep-room_occupancy";
+            out.collect(logicalTopic + "," + decision);
         }
 
         /**
